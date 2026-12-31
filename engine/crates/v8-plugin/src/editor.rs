@@ -14,6 +14,7 @@ use nih_plug_egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stro
 use nih_plug_egui::{create_egui_editor, idle_check_id, widgets, IdleCheck};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -109,8 +110,8 @@ pub fn create(params: Arc<V8Params>, shared: Arc<Shared>) -> Option<Box<dyn Edit
         let send = |c: Cmd| {
             if let Ok(mut tx) = shared.cmd.lock() { let _ = tx.push(c); }
         };
-        if st.status.is_empty() {
-            if let Ok(s) = shared.status.lock() { st.status = s.clone(); }
+        if let Ok(s) = shared.status.lock() {
+            if st.status != *s { st.status = s.clone(); }
         }
         let fp = fingerprint(&shared, &params);
         if shown.swap(fp, Ordering::Relaxed) != fp {
@@ -134,7 +135,7 @@ pub fn create(params: Arc<V8Params>, shared: Arc<Shared>) -> Option<Box<dyn Edit
             let pan = Pan { o: rect.min, s: w / PW };
             draw_panel(ui, &pan, &ram, st, &send, &params, setter);
             ui.add_space(8.0);
-            strip(ui, st, &send, &params, setter);
+            strip(ui, st, &params, &shared, setter);
             ui.add_space(6.0);
             vpk5(ui, st, &send, &params, setter);
         });
@@ -429,25 +430,42 @@ fn digit(p: &egui::Painter, r: Rect, seg: u8, s: f32) {
     p.circle_filled(Pos2::new(x0 + w + 4.0 * s, y0 + h), 2.2 * s, if seg & 0x80 != 0 { LED_ON } else { SEG_OFF });
 }
 
+/// Ask for a bank file and load it. The dialog must not open inside the egui pass: it runs its own event loop, and
+/// baseview panics ("RefCell already borrowed") when a mouse or key event reaches the window during a pass. So it
+/// opens from the main queue once the pass is over (macOS wants dialogs on the main thread), or on its own thread.
+fn pick_bank(params: Arc<V8Params>, shared: Arc<Shared>) {
+    if shared.bank_dialog.swap(true, Ordering::Relaxed) { return; } // already open
+    let pick = move || {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Voyetra banks", &["syx", "wav", "bin"]).pick_file() {
+            let msg = load_bank(&path, &params, &shared).unwrap_or_else(|e| e);
+            if let Ok(mut s) = shared.status.lock() { *s = msg; }
+        }
+        shared.bank_dialog.store(false, Ordering::Relaxed);
+    };
+    #[cfg(target_os = "macos")]
+    dispatch2::DispatchQueue::main().exec_async(pick);
+    #[cfg(not(target_os = "macos"))]
+    std::thread::spawn(pick);
+}
+
+/// Put a bank file into the battery RAM and power-cycle the instrument; returns the status line.
+fn load_bank(path: &Path, params: &V8Params, shared: &Shared) -> Result<String, String> {
+    let b = bank::load(path)?;
+    let mut img = params.bram.lock().map(|b| b.clone()).unwrap_or_default();
+    if img.len() != 0x2000 { img = crate::default_bram(); }
+    b.apply(&mut img);
+    if let Ok(mut pb) = params.bram.lock() { *pb = img.clone(); }
+    let boxed: Box<[u8; 0x2000]> = img.into_boxed_slice().try_into().unwrap();
+    if let Ok(mut tx) = shared.cmd.lock() { let _ = tx.push(Cmd::LoadBram(boxed)); }
+    Ok(format!("{}: {} loaded", path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default(), b.summary()))
+}
+
 /// Bank loading and the analog performance controls.
-fn strip(ui: &mut egui::Ui, st: &mut UiState, send: &dyn Fn(Cmd), params: &V8Params, setter: &ParamSetter) {
+fn strip(ui: &mut egui::Ui, st: &mut UiState, params: &Arc<V8Params>, shared: &Arc<Shared>, setter: &ParamSetter) {
     ui.horizontal(|ui| {
         ui.style_mut().visuals.override_text_color = Some(TEXT);
         if ui.button("LOAD BANK…").on_hover_text("SysEx dump (.syx), cassette recording (.wav) or battery image (.bin)").clicked() {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Voyetra banks", &["syx", "wav", "bin"]).pick_file() {
-                st.status = match bank::load(&path) {
-                    Ok(b) => {
-                        let mut img = params.bram.lock().map(|b| b.clone()).unwrap_or_default();
-                        if img.len() != 0x2000 { img = crate::default_bram(); }
-                        b.apply(&mut img);
-                        if let Ok(mut pb) = params.bram.lock() { *pb = img.clone(); }
-                        let boxed: Box<[u8; 0x2000]> = img.into_boxed_slice().try_into().unwrap();
-                        send(Cmd::LoadBram(boxed));
-                        format!("{}: {} loaded", path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default(), b.summary())
-                    }
-                    Err(e) => e,
-                };
-            }
+            pick_bank(params.clone(), shared.clone());
         }
         ui.label(&st.status);
     });

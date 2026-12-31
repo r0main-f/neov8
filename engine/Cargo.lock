@@ -3396,6 +3396,7 @@ version = "0.9.1"
 name = "v8-plugin"
 version = "0.9.1"
 dependencies = [
+ "dispatch2",
  "midir",
  "nih_plug",
  "nih_plug_egui",

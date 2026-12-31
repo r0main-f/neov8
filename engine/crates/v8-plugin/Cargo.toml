@@ -24,5 +24,9 @@ rtrb = "0.3"
 midir = "0.9.1"
 rfd = "0.15"
 
+# the bank dialog opens from the main queue (editor.rs pick_bank); the version rfd already uses
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

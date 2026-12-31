@@ -68,6 +68,8 @@ pub struct Shared {
     pub cmd: Mutex<rtrb::Producer<Cmd>>,
     pub bram_dirty: AtomicBool,
     pub ready: AtomicBool,
+    /// the LOAD BANK file dialog is open
+    pub bank_dialog: AtomicBool,
     /// last bank / start message for the editor
     pub status: Mutex<String>,
 }
@@ -196,6 +198,7 @@ impl Default for NeoV8 {
                 cmd: Mutex::new(tx),
                 bram_dirty: AtomicBool::new(false),
                 ready: AtomicBool::new(false),
+                bank_dialog: AtomicBool::new(false),
                 status: Mutex::new(String::new()),
             }),
             cmd_rx: rx,
