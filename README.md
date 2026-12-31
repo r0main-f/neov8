@@ -65,9 +65,13 @@ Needs Rust (`brew install rustup && rustup default stable`; the npm scripts find
   pressure / Fc-pedal controls and a VPK-5 keyboard drawn after the real one: 61 keys (velocity from where a key is
   pressed), the joystick (drag it: left / right = −X / +X modulation, up / down = pitch bend; it springs back), the
   ← / → (REV / FWD) buttons and the three front trimmers (pitch-bend range up and down, pressure sensitivity).
-  Knobs turn by dragging up or down (double-click centres a trimmer); A440 latches as the shift key for the next button. It uses the first MIDI
-  input it finds (a USB keyboard or interface); `npm run app -- --midi-input ""` lists the ports,
-  `--midi-output <name>` sends the instrument's MIDI out, `--help` shows the audio options.
+  Knobs turn by dragging up or down (double-click centres a trimmer); A440 latches as the shift key for the next button.
+* **Audio and MIDI settings:** AUDIO/MIDI (below the panel, app only) sets the output device, the pair of channels,
+  the sample rate, the buffer size and the MIDI input. Changes apply at once and are kept in `audio.json`, next to
+  `battery.bin`. The app starts on the system's output at its current rate, with the first MIDI input it finds (a USB
+  keyboard or interface); a saved device that is not connected is replaced for that run, and the panel says so.
+  Command-line options win over the saved settings: `npm run app -- --midi-input ""` lists the ports,
+  `--midi-output <name>` sends the instrument's MIDI out, `--help` shows the rest.
 * **Sound banks:** LOAD BANK (below the panel) or `npm run app -- --bank <file>` loads a SysEx dump (`.syx`,
   Rev4 / NeoV8 program and step dumps), a cassette recording (`.wav`, decoded like the ROM's tape reader) or an
   8 KB battery image (`.bin`), then power-cycles the instrument; the tuning is kept. On a first start (fresh

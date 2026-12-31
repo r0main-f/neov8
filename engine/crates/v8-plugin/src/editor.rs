@@ -8,7 +8,7 @@
 //! button, as holding it on the panel.
 
 use crate::panel::{self, OCT_L, OCT_R, POTS_L, POTS_R, POT_ARP_SPEED};
-use crate::{bank, Cmd, Shared, V8Params, STANDALONE};
+use crate::{audio, audio_panel, bank, Cmd, Shared, V8Params, STANDALONE};
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use nih_plug_egui::{create_egui_editor, idle_check_id, widgets, IdleCheck};
@@ -23,9 +23,9 @@ const PW: f32 = 1560.0;
 const PH: f32 = 450.0;
 const EAR: f32 = 30.0;
 // colours
-const BLACK: Color32 = Color32::from_rgb(20, 20, 20);
-const LINE: Color32 = Color32::from_rgb(185, 185, 185);
-const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
+pub(crate) const BLACK: Color32 = Color32::from_rgb(20, 20, 20);
+pub(crate) const LINE: Color32 = Color32::from_rgb(185, 185, 185);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
 const CREAM: Color32 = Color32::from_rgb(231, 225, 207);
 const RED: Color32 = Color32::from_rgb(200, 40, 52);
 const BLUE: Color32 = Color32::from_rgb(70, 150, 200);
@@ -65,6 +65,7 @@ struct UiState {
     joy: (f32, f32),
     vpk_rev: bool,
     vpk_fwd: bool,
+    audio_panel: bool,
 }
 
 /// Panel units -> screen.
@@ -86,6 +87,7 @@ fn fingerprint(shared: &Shared, params: &V8Params) -> u64 {
     for d in &shared.display { d.load(Ordering::Relaxed).hash(&mut h); }
     shared.ready.load(Ordering::Relaxed).hash(&mut h);
     if let Ok(s) = shared.status.try_lock() { s.hash(&mut h); }
+    if let Some(c) = audio::control() { c.generation().hash(&mut h); }
     for p in [
         &params.master, &params.master_tune, &params.joystick_x, &params.joystick_y, &params.pressure, &params.fc_pedal,
         &params.bend_up, &params.bend_down, &params.pressure_sens,
@@ -96,7 +98,7 @@ fn fingerprint(shared: &Shared, params: &V8Params) -> u64 {
 }
 
 pub fn create(params: Arc<V8Params>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
-    let state = UiState { a440: false, pots: [64.0; 16], note: None, last_save: Instant::now(), status: String::new(), joy: (0.0, 0.0), vpk_rev: false, vpk_fwd: false };
+    let state = UiState { a440: false, pots: [64.0; 16], note: None, last_save: Instant::now(), status: String::new(), joy: (0.0, 0.0), vpk_rev: false, vpk_fwd: false, audio_panel: false };
     // The window runs an egui pass only on input, on a requested repaint or when the fingerprint of what it
     // shows changed (vendor/egui-baseview/NEOV8.md): an idle panel costs a hash per screen refresh.
     let shown = Arc::new(AtomicU64::new(0));
@@ -138,6 +140,9 @@ pub fn create(params: Arc<V8Params>, shared: Arc<Shared>) -> Option<Box<dyn Edit
             ui.add_space(6.0);
             vpk5(ui, st, &send, &params, setter);
         });
+        if st.audio_panel {
+            if let Some(c) = audio::control() { st.audio_panel = audio_panel::show(ctx, c); }
+        }
     })
 }
 
@@ -447,6 +452,12 @@ fn strip(ui: &mut egui::Ui, st: &mut UiState, send: &dyn Fn(Cmd), params: &V8Par
                     }
                     Err(e) => e,
                 };
+            }
+        }
+        if let Some(c) = audio::control() {
+            if ui.button("AUDIO/MIDI…").on_hover_text("Output device, channels, sample rate, buffer size and MIDI input").clicked() {
+                c.refresh();
+                st.audio_panel = true;
             }
         }
         ui.label(&st.status);

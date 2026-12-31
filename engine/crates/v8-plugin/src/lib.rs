@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use v8_core::Instrument;
 use v8_voice::calib::{JOY_BEND_MAX_ST, JOY_BEND_MIN_ST, MASTER_TUNE_ST};
 
+pub mod audio;
+mod audio_panel;
 pub mod bank;
 mod editor;
 pub mod panel;
@@ -234,10 +236,10 @@ pub fn default_bram() -> Vec<u8> {
     b
 }
 
-/// Battery-RAM file of the standalone app.
-pub fn bram_file() -> Option<PathBuf> {
+/// Folder of the standalone app's files.
+pub fn data_dir() -> Option<PathBuf> {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
-    let dir = if cfg!(target_os = "windows") {
+    Some(if cfg!(target_os = "windows") {
         PathBuf::from(std::env::var_os("APPDATA")?).join("NeoV8")
     } else if cfg!(target_os = "macos") {
         home()?.join("Library/Application Support/NeoV8")
@@ -246,9 +248,11 @@ pub fn bram_file() -> Option<PathBuf> {
             Some(d) if !d.is_empty() => PathBuf::from(d).join("neov8"),
             _ => home()?.join(".local/share/neov8"),
         }
-    };
-    Some(dir.join("battery.bin"))
+    })
 }
+
+/// Battery-RAM file of the standalone app.
+pub fn bram_file() -> Option<PathBuf> { Some(data_dir()?.join("battery.bin")) }
 
 pub fn save_bram_file(bram: &[u8]) {
     if let Some(p) = bram_file() {
