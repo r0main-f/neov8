@@ -60,14 +60,23 @@ Needs Rust (`brew install rustup && rustup default stable`; the npm scripts find
 
 * **Standalone app:** `npm run app:install` builds `NeoV8.app` (icon in `tools/app/`, made by `make-icon.py`) and
   installs it in `~/Applications`: open it from Finder, Spotlight or Launchpad. `npm run app` builds and starts it
-  from the terminal. It shows NeoV8 with a front panel drawn after a real
-  Rev4 module (displays, LEDs, every button, the trimmers, arpeggiator speed, MASTER TUNE / VOLUME, POWER), the
+  from the terminal. It shows NeoV8 with a front panel rendered after a real
+  Rev4 module (`tools/panel/`: displays, LEDs, every button, the trimmers, arpeggiator speed, MASTER TUNE / VOLUME, POWER), the
   pressure / Fc-pedal controls and a VPK-5 keyboard drawn after the real one: 61 keys (velocity from where a key is
   pressed), the joystick (drag it: left / right = −X / +X modulation, up / down = pitch bend; it springs back), the
   ← / → (REV / FWD) buttons and the three front trimmers (pitch-bend range up and down, pressure sensitivity).
-  Knobs turn by dragging up or down (double-click centres a trimmer); A440 latches as the shift key for the next button. It uses the first MIDI
-  input it finds (a USB keyboard or interface); `npm run app -- --midi-input ""` lists the ports,
-  `--midi-output <name>` sends the instrument's MIDI out, `--help` shows the audio options.
+  Knobs turn by dragging up or down, with Shift ten times finer (double-click centres a trimmer); A440 latches as the
+  shift key for the next button.
+* **Size:** the percentage at the right below the panel sets the window from 60 to 200 %, or to what fits the screen;
+  so do Cmd (Ctrl on Windows and Linux) with `+`, `-` and `0`, and dragging the corner. KEYS hides the on-screen
+  keyboard. The last choice is kept in `ui.json`, next to `battery.bin`, for the app and for new plugin instances; a
+  DAW project keeps its own, also when it is opened on a smaller screen.
+* **Audio and MIDI settings:** AUDIO/MIDI (below the panel, app only) sets the output device, the pair of channels,
+  the sample rate, the buffer size and the MIDI input. Changes apply at once and are kept in `audio.json`, next to
+  `battery.bin`. The app starts on the system's output at its current rate, with the first MIDI input it finds (a USB
+  keyboard or interface); a saved device that is not connected is replaced for that run, and the panel says so.
+  Command-line options win over the saved settings: `npm run app -- --midi-input ""` lists the ports,
+  `--midi-output <name>` sends the instrument's MIDI out, `--help` shows the rest.
 * **Sound banks:** LOAD BANK (below the panel) or `npm run app -- --bank <file>` loads a SysEx dump (`.syx`,
   Rev4 / NeoV8 program and step dumps), a cassette recording (`.wav`, decoded like the ROM's tape reader) or an
   8 KB battery image (`.bin`), then power-cycles the instrument; the tuning is kept. On a first start (fresh
@@ -80,7 +89,11 @@ Needs Rust (`brew install rustup && rustup default stable`; the npm scripts find
   whole instrument whose battery RAM (programs, steps, tuning) is saved with the DAW project, and a new instance
   starts like the app's first start. Notes on MIDI channel 1 reach the RIGHT side (both sides in LAYER and WHOLE 8),
   channel 2 the LEFT side. MASTER volume / tune, joystick X, pressure and Fc pedal are automatable. The bundles are
-  ad-hoc signed for this Mac only (no notarisation); AU (Logic) is not built.
+  ad-hoc signed for this Mac only (no notarisation).
+* **Audio Unit (Logic, GarageBand):** `npm run au` wraps the CLAP plugin as an AUv2 with free-audio's
+  [clap-wrapper](https://github.com/free-audio/clap-wrapper) and installs `NeoV8.component` in
+  `~/Library/Audio/Plug-Ins/Components`. Needs CMake (`brew install cmake`) and the Xcode command-line tools; the
+  first build downloads clap-wrapper and Apple's AudioUnitSDK. Check it with `auval -v aumu Voy8 NeoV`.
 * **Windows and Linux:** the CI workflow (`.github/workflows/build.yml`) builds the app and both plugins for Linux
   (x86-64), Windows (64-bit) and macOS (universal) on every push; each run's artifacts hold `NeoV8-linux.tar.gz`,
   `NeoV8-windows.zip` and `NeoV8-macos.zip` with install notes (`tools/dist/`). Nothing else needs installing:

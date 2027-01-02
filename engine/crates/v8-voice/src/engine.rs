@@ -221,8 +221,8 @@ impl Engine {
                 self.depth[side][b] = if self.banks[side][b].invert { -g } else { g };
             }
         }
-        for side in 0..2 {
-            self.vol_t[side] = vca_gain(st.frac(0x53 + 4 * side) * VFS, VFS) * 1.5;
+        for (side, vol) in self.vol_t.iter_mut().enumerate() {
+            *vol = vca_gain(st.frac(0x53 + 4 * side) * VFS, VFS) * 1.5;
         }
     }
 

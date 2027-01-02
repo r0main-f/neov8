@@ -5,11 +5,14 @@ Nothing else to install.
 
 App:     drag NeoV8.app into Applications.
 Plugins: copy NeoV8.clap to ~/Library/Audio/Plug-Ins/CLAP/
-         and NeoV8.vst3 to ~/Library/Audio/Plug-Ins/VST3/ (create the folders if needed), then rescan in your DAW.
+         NeoV8.vst3 to ~/Library/Audio/Plug-Ins/VST3/
+         and NeoV8.component (Audio Unit: Logic, GarageBand) to ~/Library/Audio/Plug-Ins/Components/
+         (create the folders if needed), then rescan in your DAW.
 
 These builds are not notarised by Apple. The first time, right-click NeoV8.app and choose Open (or allow it in
 System Settings > Privacy & Security). For the plugins, if your DAW refuses them, run in Terminal:
-    xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/NeoV8.clap ~/Library/Audio/Plug-Ins/VST3/NeoV8.vst3
+    xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/NeoV8.clap ~/Library/Audio/Plug-Ins/VST3/NeoV8.vst3 \
+        ~/Library/Audio/Plug-Ins/Components/NeoV8.component
 
 The Octave-Plateau factory bank (cassette B2: 100 programs, 100 steps) is built in and loaded on the first start.
 It is also here as voyetra-factory-b2.syx: LOAD BANK reloads it, and any SysEx tool can send it to a real Voyetra

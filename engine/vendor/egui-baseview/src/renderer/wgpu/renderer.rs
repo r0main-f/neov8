@@ -217,7 +217,8 @@ impl Renderer {
 
         let shapes = std::mem::take(&mut full_output.shapes);
 
-        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        // NeoV8: at the density of the pass, which differs from the window's when the pass has resized it
+        let clipped_primitives = egui_ctx.tessellate(shapes, full_output.pixels_per_point);
 
         let mut encoder =
             self.render_state

@@ -19,7 +19,9 @@ compile_error!("There's currently no software rendering support for egui");
 
 /// Re-export for convenience.
 pub use egui_baseview::egui;
-pub use egui_baseview::{idle_check_id, IdleCheck};
+pub use egui_baseview::{
+    design_width_id, idle_check_id, window_scale_id, DesignWidth, IdleCheck, WindowScale,
+};
 
 mod editor;
 pub mod resizable_window;
@@ -65,22 +67,43 @@ where
 /// State for an `nih_plug_egui` editor.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EguiState {
-    /// The window's size in logical pixels before applying `scale_factor`.
-    #[serde(with = "nih_plug::params::persist::serialize_atomic_cell")]
+    /// The window's current size in logical pixels before applying `scale_factor`.
+    #[serde(skip)]
     size: AtomicCell<(u32, u32)>,
+
+    /// The size that is persisted: the last one that was chosen. It differs from the current size
+    /// while the window is made to fit a smaller screen.
+    #[serde(rename = "size", with = "nih_plug::params::persist::serialize_atomic_cell")]
+    saved: AtomicCell<(u32, u32)>,
 
     /// The new size of the window, if it was requested to resize by the GUI.
     #[serde(skip)]
-    requested_size: AtomicCell<Option<(u32, u32)>>,
+    request: AtomicCell<Option<Request>>,
 
     /// Whether the editor's window is currently open.
     #[serde(skip)]
     open: AtomicBool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Request {
+    size: (u32, u32),
+    save: bool,
+}
+
 impl<'a> PersistentField<'a, EguiState> for Arc<EguiState> {
     fn set(&self, new_value: EguiState) {
-        self.size.store(new_value.size.load());
+        let size = new_value.saved.load();
+        if self.is_open() {
+            // The open window has to follow. When the state brings the size it already has, it may have
+            // been made to fit the screen, which has to stay.
+            if self.request.load().is_some() || size != self.saved.load() {
+                self.request_size(size);
+            }
+        } else {
+            self.size.store(size);
+            self.saved.store(size);
+        }
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -97,7 +120,8 @@ impl EguiState {
     pub fn from_size(width: u32, height: u32) -> Arc<EguiState> {
         Arc::new(EguiState {
             size: AtomicCell::new((width, height)),
-            requested_size: Default::default(),
+            saved: AtomicCell::new((width, height)),
+            request: Default::default(),
             open: AtomicBool::new(false),
         })
     }
@@ -107,14 +131,163 @@ impl EguiState {
         self.size.load()
     }
 
+    /// The size that is persisted, see [`request_fit()`][Self::request_fit()].
+    pub fn saved_size(&self) -> (u32, u32) {
+        self.saved.load()
+    }
+
     /// Whether the GUI is currently visible.
     // Called `is_open()` instead of `open()` to avoid the ambiguity.
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
     }
 
-    /// Set the new size that will be used to resize the window if the host allows.
-    fn set_requested_size(&self, new_size: (u32, u32)) {
-        self.requested_size.store(Some(new_size));
+    /// Ask for a new window size, which is persisted if the host allows it.
+    pub fn request_size(&self, size: (u32, u32)) {
+        self.request.store(Some(Request { size, save: true }));
+    }
+
+    /// Ask for a new window size for now, for instance because the screen is too small. The
+    /// persisted size stays as it is.
+    pub fn request_fit(&self, size: (u32, u32)) {
+        self.request.store(Some(Request { size, save: false }));
+    }
+
+    /// The window has closed. The next one may open on a larger screen, so it starts from the persisted
+    /// size again.
+    pub(crate) fn closed(&self) {
+        self.open.store(false, Ordering::Release);
+        if let Some(Request { size, save: true }) = self.request.swap(None) {
+            self.saved.store(size);
+        }
+        self.size.store(self.saved.load());
+    }
+
+    /// The size to tell the host: the requested one while there is a request.
+    pub fn pending_or_current(&self) -> (u32, u32) {
+        self.request.load().map_or(self.size(), |r| r.size)
+    }
+
+    /// Settle a pending request. `ask_host` makes the host read
+    /// [`pending_or_current()`][Self::pending_or_current()], so the request has to stay until the
+    /// host has answered. Returns the new size if the host agreed.
+    pub(crate) fn resolve_request(&self, ask_host: impl FnOnce() -> bool) -> Option<(u32, u32)> {
+        let request = self.request.load()?;
+        let accepted = ask_host();
+        if accepted {
+            self.size.store(request.size);
+            if request.save {
+                self.saved.store(request.size);
+            }
+        }
+        // Unless another one came in meanwhile
+        let _ = self.request.compare_exchange(Some(request), None);
+        accepted.then_some(request.size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_is_asked_for_the_new_size() {
+        let s = EguiState::from_size(1400, 715);
+        s.request_size((2100, 1073));
+        let mut asked = None;
+        assert_eq!(
+            s.resolve_request(|| {
+                asked = Some(s.pending_or_current());
+                true
+            }),
+            Some((2100, 1073))
+        );
+        assert_eq!(asked, Some((2100, 1073)));
+        assert_eq!((s.size(), s.saved_size()), ((2100, 1073), (2100, 1073)));
+    }
+
+    #[test]
+    fn a_refused_size_changes_nothing_and_the_next_request_works() {
+        let s = EguiState::from_size(1400, 715);
+        s.request_size((2800, 1430));
+        assert_eq!(s.resolve_request(|| false), None);
+        assert_eq!(
+            (s.size(), s.saved_size(), s.pending_or_current()),
+            ((1400, 715), (1400, 715), (1400, 715))
+        );
+        s.request_size((1750, 894));
+        assert_eq!(s.resolve_request(|| true), Some((1750, 894)));
+    }
+
+    #[test]
+    fn a_request_made_while_the_host_is_asked_is_kept() {
+        let s = EguiState::from_size(1400, 715);
+        s.request_size((1750, 894));
+        s.resolve_request(|| {
+            s.request_size((2100, 1073));
+            true
+        });
+        assert_eq!(s.resolve_request(|| true), Some((2100, 1073)));
+        assert_eq!(s.resolve_request(|| true), None);
+    }
+
+    #[test]
+    fn fitting_the_screen_keeps_the_saved_size() {
+        let s = EguiState::from_size(2800, 1430);
+        s.request_fit((1400, 715));
+        s.resolve_request(|| true);
+        assert_eq!((s.size(), s.saved_size()), ((1400, 715), (2800, 1430)));
+    }
+
+    #[test]
+    fn a_closed_window_forgets_the_screen_it_was_made_to_fit() {
+        let s = EguiState::from_size(2800, 1430);
+        s.request_fit((1400, 715));
+        s.resolve_request(|| true);
+        s.closed();
+        assert_eq!((s.size(), s.saved_size()), ((2800, 1430), (2800, 1430)));
+        // a state loaded right before closing is not lost, a fit is
+        s.request_size((1750, 894));
+        s.closed();
+        s.request_fit((840, 429));
+        s.closed();
+        assert_eq!((s.size(), s.pending_or_current()), ((1750, 894), (1750, 894)));
+    }
+
+    #[test]
+    fn the_same_state_loaded_again_keeps_a_window_made_to_fit() {
+        let s = EguiState::from_size(2800, 1430);
+        s.open.store(true, Ordering::Release);
+        s.request_fit((1400, 715));
+        s.resolve_request(|| true);
+        PersistentField::set(&s, loaded(2800, 1430));
+        assert_eq!(s.resolve_request(|| true), None);
+        assert_eq!((s.size(), s.saved_size()), ((1400, 715), (2800, 1430)));
+        // but it does replace a size that is still waiting
+        s.request_size((1750, 894));
+        PersistentField::set(&s, loaded(2800, 1430));
+        assert_eq!(s.pending_or_current(), (2800, 1430));
+    }
+
+    fn loaded(width: u32, height: u32) -> EguiState {
+        Arc::into_inner(EguiState::from_size(width, height)).unwrap()
+    }
+
+    #[test]
+    fn state_loaded_into_an_open_window_becomes_a_request() {
+        let s = EguiState::from_size(1400, 715);
+        let loaded = || Arc::into_inner(EguiState::from_size(1750, 894)).unwrap();
+        s.open.store(true, Ordering::Release);
+        PersistentField::set(&s, loaded());
+        assert_eq!((s.size(), s.pending_or_current()), ((1400, 715), (1750, 894)));
+        s.open.store(false, Ordering::Release);
+        PersistentField::set(&s, loaded());
+        assert_eq!((s.size(), s.saved_size()), ((1750, 894), (1750, 894)));
+    }
+
+    #[test]
+    fn window_sizes_are_points_and_the_canvas_is_pixels() {
+        let p = editor::physical((1400, 715), 2.0);
+        assert_eq!((p.width, p.height), (2800, 1430));
     }
 }

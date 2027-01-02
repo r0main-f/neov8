@@ -17,9 +17,16 @@ use std::sync::{Arc, Mutex};
 use v8_core::Instrument;
 use v8_voice::calib::{JOY_BEND_MAX_ST, JOY_BEND_MIN_ST, MASTER_TUNE_ST};
 
+pub mod audio;
+mod audio_panel;
 pub mod bank;
 mod editor;
+pub mod layout;
 pub mod panel;
+mod resample;
+mod skin;
+pub mod zoom;
+mod zoom_ui;
 
 /// The NeoV8 ROM, built by `npm run fw` (firmware/build/neov8.bin).
 pub static NEOV8_ROM: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../firmware/build/neov8.bin"));
@@ -68,6 +75,8 @@ pub struct Shared {
     pub cmd: Mutex<rtrb::Producer<Cmd>>,
     pub bram_dirty: AtomicBool,
     pub ready: AtomicBool,
+    /// the LOAD BANK file dialog is open
+    pub bank_dialog: AtomicBool,
     /// last bank / start message for the editor
     pub status: Mutex<String>,
 }
@@ -106,8 +115,11 @@ pub struct V8Params {
 
 impl Default for V8Params {
     fn default() -> Self {
+        // the last choice; tests must not depend on the user's file
+        let ui = zoom::file().filter(|_| !cfg!(test)).map(|p| zoom::Saved::load(&p)).unwrap_or_default();
+        let (w, h) = zoom::size(ui.width, ui.keys);
         Self {
-            editor_state: EguiState::from_size(1400, 715),
+            editor_state: EguiState::from_size(w, h),
             bram: Mutex::new(Vec::new()),
             master: FloatParam::new("Master volume", 0.8, FloatRange::Linear { min: 0.0, max: 1.0 }),
             master_tune: FloatParam::new("Master tune", 0.0, FloatRange::Linear { min: -MASTER_TUNE_ST as f32, max: MASTER_TUNE_ST as f32 }).with_unit(" st"),
@@ -196,6 +208,7 @@ impl Default for NeoV8 {
                 cmd: Mutex::new(tx),
                 bram_dirty: AtomicBool::new(false),
                 ready: AtomicBool::new(false),
+                bank_dialog: AtomicBool::new(false),
                 status: Mutex::new(String::new()),
             }),
             cmd_rx: rx,
@@ -234,10 +247,10 @@ pub fn default_bram() -> Vec<u8> {
     b
 }
 
-/// Battery-RAM file of the standalone app.
-pub fn bram_file() -> Option<PathBuf> {
+/// Folder of the standalone app's files.
+pub fn data_dir() -> Option<PathBuf> {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
-    let dir = if cfg!(target_os = "windows") {
+    Some(if cfg!(target_os = "windows") {
         PathBuf::from(std::env::var_os("APPDATA")?).join("NeoV8")
     } else if cfg!(target_os = "macos") {
         home()?.join("Library/Application Support/NeoV8")
@@ -246,9 +259,11 @@ pub fn bram_file() -> Option<PathBuf> {
             Some(d) if !d.is_empty() => PathBuf::from(d).join("neov8"),
             _ => home()?.join(".local/share/neov8"),
         }
-    };
-    Some(dir.join("battery.bin"))
+    })
 }
+
+/// Battery-RAM file of the standalone app.
+pub fn bram_file() -> Option<PathBuf> { Some(data_dir()?.join("battery.bin")) }
 
 pub fn save_bram_file(bram: &[u8]) {
     if let Some(p) = bram_file() {
@@ -447,6 +462,7 @@ nih_export_vst3!(NeoV8);
 #[cfg(test)]
 mod tests {
     use super::MidiOut;
+    use nih_plug_egui::EguiState;
 
     #[test]
     fn midi_out_splits_messages_with_running_status_and_sysex() {
@@ -458,5 +474,16 @@ mod tests {
             got,
             vec![vec![0x90, 60, 100], vec![0x90, 62, 0], vec![0xc1, 5], vec![0xf0, 0x03, 0x41, 0x00, 0xf7], vec![0xf8], vec![0xb0, 7, 100]]
         );
+    }
+
+    /// Projects saved before the window could be resized hold this form, and it carries the chosen size, not one
+    /// reduced to fit a screen.
+    #[test]
+    fn the_window_size_is_stored_as_before() {
+        let s = EguiState::from_size(1400, 715);
+        s.request_fit((840, 429));
+        assert_eq!(serde_json::to_string(&*s).unwrap(), r#"{"size":[1400,715]}"#);
+        let old: EguiState = serde_json::from_str(r#"{"size":[2800,1430]}"#).unwrap();
+        assert_eq!(old.saved_size(), (2800, 1430));
     }
 }

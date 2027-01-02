@@ -67,6 +67,9 @@ pub(crate) fn translate_virtual_key(key: &keyboard_types::Key) -> Option<egui::K
             'x' => Key::X,
             'y' => Key::Y,
             'z' => Key::Z,
+            '+' => Key::Plus,
+            '-' => Key::Minus,
+            '=' => Key::Equals,
             _ => {
                 return None;
             }

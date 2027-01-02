@@ -1,7 +1,9 @@
 //! NeoV8 standalone: `neov8 [nih-plug standalone options]`.
 //!
-//! Defaults: CoreAudio on macOS, WASAPI on Windows, ALSA on Linux (nih-plug's "auto" means JACK or silence), 256-sample periods, and the first MIDI input port (e.g. a USB keyboard) when no
-//! `--midi-input` is given. `neov8 --midi-input ""` lists the ports; `neov8 --help` shows every option.
+//! Defaults: CoreAudio on macOS, WASAPI on Windows, ALSA on Linux (nih-plug's "auto" means JACK or silence), the
+//! system's output device at its own sample rate, 256-sample periods, and the first MIDI input port (e.g. a USB
+//! keyboard). The AUDIO/MIDI panel changes them and saves the choices in audio.json, next to battery.bin; options on
+//! the command line win for that run. `neov8 --midi-input ""` lists the ports; `neov8 --help` shows every option.
 //! `--bank <file>` loads a bank at start (.syx dump, .wav cassette recording, 8 KB battery image).
 //! Battery RAM (programs, steps, tuning) is kept in battery.bin: ~/Library/Application Support/NeoV8 (macOS),
 //! %APPDATA%\NeoV8 (Windows), ~/.local/share/neov8 (Linux).
@@ -35,20 +37,11 @@ fn main() {
     if !has(&args, "--backend") && !has(&args, "-b") {
         args.extend(["--backend".into(), backend.into()]);
     }
-    if !has(&args, "--period-size") && !has(&args, "-p") {
-        args.extend(["--period-size".into(), "256".into()]);
-    }
-    if !has(&args, "--midi-input") {
-        if let Ok(midi) = midir::MidiInput::new("NeoV8 port scan") {
-            let names: Vec<String> = midi.ports().iter().filter_map(|p| midi.port_name(p).ok()).collect();
-            match names.first() {
-                Some(first) => {
-                    eprintln!("NeoV8: MIDI input \"{first}\" (other ports: {:?}; choose with --midi-input)", &names[1..]);
-                    args.extend(["--midi-input".into(), first.clone()]);
-                }
-                None => eprintln!("NeoV8: no MIDI input port found; play with the on-screen keyboard"),
-            }
-        }
-    }
-    nih_export_standalone_with_args::<NeoV8, _>(args);
+    // the saved settings, or defaults on a first start; the command line overrides them for this run
+    let ports: Vec<String> = midir::MidiInput::new("NeoV8 port scan")
+        .map(|midi| midi.ports().iter().filter_map(|p| midi.port_name(p).ok()).collect())
+        .unwrap_or_default();
+    if ports.is_empty() { eprintln!("NeoV8: no MIDI input port found; play with the on-screen keyboard"); }
+    let control = v8_plugin::audio::init(ports.first().cloned());
+    nih_export_standalone_with_control::<NeoV8, _>(args, control);
 }

@@ -1,41 +1,30 @@
-//! The front panel, drawn after a real Rev4 Voyetra Eight module (photos of units in use): black panel with rack
-//! ears, outlined sections, cream / red / blue / grey square buttons with their red LEDs, red 7-segment displays,
-//! the arpeggiator speed, MASTER TUNE / VOLUME knobs and POWER rocker, and the light-grey PROGRAM PARAMETER
-//! TRIMMERS section. Below it: bank loading, the analog performance controls, and an on-screen keyboard.
+//! The front panel: pictures of a Rev4 Voyetra Eight module (skin.rs, made by tools/panel), with every control at its
+//! place on the real unit (layout.rs). Below it: bank loading, the analog performance controls, and an on-screen
+//! keyboard.
 //!
-//! Everything is laid out in panel units (1560 x 450, rack ears included) and scaled to the window. Knobs turn by
-//! dragging up / down; double-click returns a trimmer to its centre. A440 latches as the shift key for the next
-//! button, as holding it on the panel.
+//! Knobs turn by dragging up / down, with Shift ten times finer; double-click returns a trimmer to its centre. A440
+//! latches as the shift key for the next button, as holding it on the panel.
 
-use crate::panel::{self, OCT_L, OCT_R, POTS_L, POTS_R, POT_ARP_SPEED};
-use crate::{bank, Cmd, Shared, V8Params, STANDALONE};
+use crate::layout;
+use crate::panel::{self, OCT_L, OCT_R, POT_ARP_SPEED};
+use crate::skin::{Placed, Skin};
+use crate::{audio, audio_panel, bank, zoom_ui, Cmd, Shared, V8Params, STANDALONE};
 use nih_plug::prelude::*;
-use nih_plug_egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use nih_plug_egui::egui::{self, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use nih_plug_egui::{create_egui_editor, idle_check_id, widgets, IdleCheck};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// panel geometry
-const PW: f32 = 1560.0;
-const PH: f32 = 450.0;
-const EAR: f32 = 30.0;
 // colours
-const BLACK: Color32 = Color32::from_rgb(20, 20, 20);
-const LINE: Color32 = Color32::from_rgb(185, 185, 185);
-const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
+pub(crate) const BLACK: Color32 = Color32::from_rgb(20, 20, 20);
+pub(crate) const LINE: Color32 = Color32::from_rgb(185, 185, 185);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
 const CREAM: Color32 = Color32::from_rgb(231, 225, 207);
-const RED: Color32 = Color32::from_rgb(200, 40, 52);
-const BLUE: Color32 = Color32::from_rgb(70, 150, 200);
-const GREY: Color32 = Color32::from_rgb(82, 82, 82);
-const TRIM_BG: Color32 = Color32::from_rgb(206, 206, 198);
-const TRIM_TEXT: Color32 = Color32::from_rgb(34, 34, 34);
-const EAR_COL: Color32 = Color32::from_rgb(186, 186, 180);
-const LED_ON: Color32 = Color32::from_rgb(255, 36, 36);
-const LED_OFF: Color32 = Color32::from_rgb(70, 16, 16);
-const SEG_OFF: Color32 = Color32::from_rgb(52, 10, 10);
+const LATCHED: Color32 = Color32::from_rgb(255, 36, 36);
 
 // VPK-5 colours (video frames: warm light grey, natural wood cheeks, ivory keys)
 const VPK_BODY: Color32 = Color32::from_rgb(196, 194, 184);
@@ -49,12 +38,6 @@ const IVORY: Color32 = Color32::from_rgb(242, 238, 224);
 const LOW: u8 = 36; // on-screen keyboard (VPK-5 range the ROM scans: 36..96)
 const HIGH: u8 = 96;
 
-#[derive(Clone, Copy)]
-enum Kind { Cream, Red, Blue, Grey }
-
-#[derive(Clone, Copy, PartialEq)]
-enum Scale { None, Bipolar, Ten }
-
 struct UiState {
     a440: bool,
     pots: [f32; 16],
@@ -65,18 +48,9 @@ struct UiState {
     joy: (f32, f32),
     vpk_rev: bool,
     vpk_fwd: bool,
-}
-
-/// Panel units -> screen.
-struct Pan { o: Pos2, s: f32 }
-impl Pan {
-    fn p(&self, x: f32, y: f32) -> Pos2 { Pos2::new(self.o.x + (EAR + x) * self.s, self.o.y + y * self.s) }
-    fn r(&self, x: f32, y: f32, w: f32, h: f32) -> Rect { Rect::from_min_size(self.p(x, y), Vec2::new(w, h) * self.s) }
-    fn c(&self, x: f32, y: f32, w: f32, h: f32) -> Rect { Rect::from_center_size(self.p(x, y), Vec2::new(w, h) * self.s) }
-    fn f(&self, size: f32) -> FontId { FontId::proportional(size * self.s) }
-    fn text(&self, p: &egui::Painter, x: f32, y: f32, s: &str, size: f32, col: Color32) {
-        p.text(self.p(x, y), Align2::CENTER_CENTER, s, self.f(size), col);
-    }
+    audio_panel: bool,
+    zoom: zoom_ui::State,
+    skin: Skin,
 }
 
 /// What the panel shows that can change without input: displays and LEDs, start-up state, the status line and the
@@ -86,6 +60,7 @@ fn fingerprint(shared: &Shared, params: &V8Params) -> u64 {
     for d in &shared.display { d.load(Ordering::Relaxed).hash(&mut h); }
     shared.ready.load(Ordering::Relaxed).hash(&mut h);
     if let Ok(s) = shared.status.try_lock() { s.hash(&mut h); }
+    if let Some(c) = audio::control() { c.generation().hash(&mut h); }
     for p in [
         &params.master, &params.master_tune, &params.joystick_x, &params.joystick_y, &params.pressure, &params.fc_pedal,
         &params.bend_up, &params.bend_down, &params.pressure_sens,
@@ -96,21 +71,28 @@ fn fingerprint(shared: &Shared, params: &V8Params) -> u64 {
 }
 
 pub fn create(params: Arc<V8Params>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
-    let state = UiState { a440: false, pots: [64.0; 16], note: None, last_save: Instant::now(), status: String::new(), joy: (0.0, 0.0), vpk_rev: false, vpk_fwd: false };
+    let state = UiState { a440: false, pots: [64.0; 16], note: None, last_save: Instant::now(), status: String::new(), joy: (0.0, 0.0), vpk_rev: false, vpk_fwd: false, audio_panel: false, zoom: Default::default(), skin: Skin::default() };
     // The window runs an egui pass only on input, on a requested repaint or when the fingerprint of what it
     // shows changed (vendor/egui-baseview/NEOV8.md): an idle panel costs a hash per screen refresh.
     let shown = Arc::new(AtomicU64::new(0));
     let (check_shared, check_params, check_shown) = (shared.clone(), params.clone(), shown.clone());
-    let check = IdleCheck(Arc::new(move || fingerprint(&check_shared, &check_params) != check_shown.load(Ordering::Relaxed)));
-    create_egui_editor(params.editor_state.clone(), state, move |ctx, _| {
+    let pictures = Arc::new(AtomicBool::new(false));
+    let check_pictures = pictures.clone();
+    let check = IdleCheck(Arc::new(move || {
+        check_pictures.load(Ordering::Relaxed) || fingerprint(&check_shared, &check_params) != check_shown.load(Ordering::Relaxed)
+    }));
+    create_egui_editor(params.editor_state.clone(), state, move |ctx, st| {
+        zoom_ui::setup(ctx, &mut st.zoom);
+        // textures belong to the window
+        st.skin = Skin::new(pictures.clone());
         ctx.data_mut(|d| d.insert_temp(idle_check_id(), check.clone()));
     }, move |ctx, setter, st| {
         let ram: [u8; 16] = std::array::from_fn(|i| shared.display[i].load(Ordering::Relaxed));
         let send = |c: Cmd| {
             if let Ok(mut tx) = shared.cmd.lock() { let _ = tx.push(c); }
         };
-        if st.status.is_empty() {
-            if let Ok(s) = shared.status.lock() { st.status = s.clone(); }
+        if let Ok(s) = shared.status.lock() {
+            if st.status != *s { st.status = s.clone(); }
         }
         let fp = fingerprint(&shared, &params);
         if shown.swap(fp, Ordering::Relaxed) != fp {
@@ -124,332 +106,194 @@ pub fn create(params: Arc<V8Params>, shared: Arc<Shared>) -> Option<Box<dyn Edit
             if let Ok(b) = params.bram.lock() { if b.len() == 0x2000 { crate::save_bram_file(&b); } }
             st.last_save = Instant::now();
         }
+        zoom_ui::begin(ctx, &params, &mut st.zoom, st.audio_panel);
         egui::CentralPanel::default().frame(egui::Frame::default().fill(Color32::from_rgb(12, 12, 12)).inner_margin(10.0)).show(ctx, |ui| {
             if !shared.ready.load(Ordering::Relaxed) {
                 ui.colored_label(TEXT, "Starting (first start: loading the bank and tuning the oscillators)…");
                 return;
             }
-            let w = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, w * PH / PW), Sense::hover());
-            let pan = Pan { o: rect.min, s: w / PW };
-            draw_panel(ui, &pan, &ram, st, &send, &params, setter);
+            let at = st.skin.place(ui, ui.max_rect().min, ui.available_width());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), at.height()), Sense::hover());
+            draw_panel(ui, &at, &ram, st, &send, &params, setter);
             ui.add_space(8.0);
-            strip(ui, st, &send, &params, setter);
-            ui.add_space(6.0);
-            vpk5(ui, st, &send, &params, setter);
+            strip(ui, st, &params, &shared, setter);
+            if zoom_ui::keys_shown(ctx) {
+                ui.add_space(6.0);
+                vpk5(ui, st, &send, &params, setter);
+            } else {
+                release_keyboard(st, &send, &params, setter);
+            }
         });
+        if st.audio_panel {
+            if let Some(c) = audio::control() { st.audio_panel = audio_panel::show(ctx, c); }
+        } else {
+            zoom_ui::grip(ctx, &params, &mut st.zoom);
+        }
     })
 }
 
-fn draw_panel(ui: &mut egui::Ui, pan: &Pan, ram: &[u8; 16], st: &mut UiState, send: &dyn Fn(Cmd), params: &V8Params, setter: &ParamSetter) {
-    let p = ui.painter().clone();
-    // rack ears and panel
-    for x0 in [-EAR, 1500.0] {
-        p.rect_filled(pan.r(x0, 0.0, EAR, PH), 3.0 * pan.s, EAR_COL);
-        for y in [45.0, PH - 45.0] {
-            p.circle_filled(pan.p(x0 + EAR / 2.0, y), 7.0 * pan.s, Color32::from_rgb(40, 40, 40));
-            p.circle_filled(pan.p(x0 + EAR / 2.0, y), 4.0 * pan.s, Color32::from_rgb(110, 110, 105));
-        }
-    }
-    p.rect_filled(pan.r(0.0, 0.0, 1500.0, PH), 2.0 * pan.s, BLACK);
-    let outline = |x: f32, y: f32, w: f32, h: f32| {
-        p.rect_stroke(pan.r(x, y, w, h), 6.0 * pan.s, Stroke::new(1.3 * pan.s, LINE), StrokeKind::Inside);
-    };
-    let led = |x: f32, y: f32, on: bool| { p.circle_filled(pan.p(x, y), 3.6 * pan.s, if on { LED_ON } else { LED_OFF }); };
-    let lit = |id: &str| panel::led(ram, id);
-    let code = |id: &str| panel::GROUPS.iter().flat_map(|g| g.1.iter()).find(|b| b.id == id).map(|b| b.code);
+/// What a click or a drag reaches, in mm: a button with its surroundings, a knob
+pub(crate) const BUTTON_AREA: f32 = 12.0;
+pub(crate) const KNOB_AREA: f32 = 16.0;
 
-    // a panel button: sends its key when clicked (shifted when A440 is latched)
-    let press = |ui: &mut egui::Ui, st: &mut UiState, id: &str, x: f32, y: f32, kind: Kind| {
-        let r = pan.c(x, y, 34.0, 30.0);
-        let resp = ui.interact(r, ui.id().with(id), Sense::click());
-        let col = match kind { Kind::Cream => CREAM, Kind::Red => RED, Kind::Blue => BLUE, Kind::Grey => GREY };
-        let col = if resp.is_pointer_button_down_on() { col.gamma_multiply(0.75) } else { col };
-        p.rect_filled(r.translate(Vec2::splat(1.5 * pan.s)), 3.0 * pan.s, Color32::from_black_alpha(160));
-        p.rect_filled(r, 3.0 * pan.s, col);
-        p.rect_stroke(r, 3.0 * pan.s, Stroke::new(1.0 * pan.s, col.gamma_multiply(0.6)), StrokeKind::Inside);
-        let hl = Rect::from_min_max(r.min + Vec2::splat(2.0 * pan.s), Pos2::new(r.max.x - 2.0 * pan.s, r.min.y + 6.0 * pan.s));
-        p.rect_filled(hl, 2.0 * pan.s, Color32::from_white_alpha(28));
+fn draw_panel(ui: &mut egui::Ui, at: &Placed, ram: &[u8; 16], st: &mut UiState, send: &dyn Fn(Cmd), params: &V8Params, setter: &ParamSetter) {
+    st.skin.panel(at);
+    st.skin.patch(at, "name");
+    st.skin.patch(at, "logo");
+
+    for &(id, x, y) in layout::BUTTONS {
+        let resp = ui.interact(at.around(x, y, BUTTON_AREA, BUTTON_AREA), ui.id().with(id), Sense::click());
+        if id == "a440" {
+            // the shift key, latched for the next button
+            if resp.clicked() { st.a440 = !st.a440; }
+            if st.a440 || resp.is_pointer_button_down_on() { st.skin.patch(at, id); }
+            if st.a440 {
+                let r = at.around(x, y, 10.0, 10.0);
+                ui.painter().rect_stroke(r, r.width() * 0.16, Stroke::new(r.width() * 0.06, LATCHED), StrokeKind::Middle);
+            }
+            continue;
+        }
+        if resp.is_pointer_button_down_on() { st.skin.patch(at, id); }
         if resp.clicked() {
-            if let Some(c) = code(id) {
-                send(Cmd::Key(if st.a440 { c & !0x40 } else { c }));
+            if let Some(b) = panel::GROUPS.iter().flat_map(|g| g.1).find(|b| b.id == id) {
+                send(Cmd::Key(if st.a440 { b.code & !0x40 } else { b.code }));
                 st.a440 = false;
             }
         }
-    };
+    }
 
-    // ---- left column
-    press(ui, st, "mute", 45.0, 55.0, Kind::Blue);
-    led(68.0, 42.0, lit("mute"));
-    pan.text(&p, 45.0, 85.0, "audio", 9.0, TEXT);
-    pan.text(&p, 45.0, 96.0, "mute", 9.0, TEXT);
-    knob(ui, pan, "phones", 52.0, 160.0, 17.0, &mut st.pots[15], Scale::Ten, false);
-    pan.text(&p, 52.0, 200.0, "headphone", 8.5, TEXT);
-    pan.text(&p, 52.0, 210.0, "monitor", 8.5, TEXT);
-    p.circle_filled(pan.p(52.0, 250.0), 13.0 * pan.s, Color32::from_rgb(150, 150, 145));
-    p.circle_filled(pan.p(52.0, 250.0), 6.0 * pan.s, Color32::from_rgb(10, 10, 10));
-    p.rect_filled(pan.c(50.0, 355.0, 54.0, 62.0), 4.0 * pan.s, Color32::from_rgb(70, 70, 68));
-    p.circle_filled(pan.p(50.0, 352.0), 17.0 * pan.s, Color32::from_rgb(25, 25, 25));
-    for k in 0..5 {
-        let a = std::f32::consts::PI * (0.15 + 0.175 * k as f32);
-        p.circle_filled(pan.p(50.0 + 9.0 * a.cos(), 352.0 + 9.0 * a.sin()), 2.0 * pan.s, Color32::from_gray(150));
-    }
-    pan.text(&p, 50.0, 400.0, "keyboard input", 8.5, TEXT);
+    let [x, y, w, h] = layout::POWER;
+    let power = ui.interact(at.around(x, y, w, h), ui.id().with("power"), Sense::click());
+    if power.is_pointer_button_down_on() { st.skin.patch(at, "power"); }
+    if power.clicked() { send(Cmd::Power); }
 
-    // ---- keyboard mode, unison
-    outline(98.0, 10.0, 78.0, 262.0);
-    pan.text(&p, 137.0, 26.0, "KEYBOARD", 10.0, TEXT);
-    pan.text(&p, 137.0, 38.0, "MODE", 10.0, TEXT);
-    for (id, y, l1, l2) in [("kb_whole", 75.0, "whole", "8 voice"), ("kb_split", 150.0, "split", ""), ("kb_layer", 222.0, "layer", "")] {
-        press(ui, st, id, 128.0, y, Kind::Cream);
-        led(160.0, y, lit(id));
-        pan.text(&p, 132.0, y + 24.0, l1, 10.5, TEXT);
-        if !l2.is_empty() { pan.text(&p, 132.0, y + 35.0, l2, 10.5, TEXT); }
-    }
-    outline(98.0, 282.0, 78.0, 152.0);
-    for (id, y, l) in [("uni_l", 315.0, "L"), ("uni_r", 395.0, "R")] {
-        press(ui, st, id, 128.0, y, Kind::Cream);
-        led(160.0, y - 14.0, lit(id));
-        pan.text(&p, 160.0, y + 2.0, l, 10.0, TEXT);
-    }
-    pan.text(&p, 137.0, 355.0, "UNISON", 11.0, TEXT);
-
-    // ---- displays
-    outline(188.0, 10.0, 370.0, 182.0);
-    for (k, x0, title) in [(0usize, 194.0, "LEFT"), (1, 344.0, "RIGHT")] {
-        outline(x0, 16.0, 98.0, 170.0);
-        pan.text(&p, x0 + 49.0, 26.0, title, 11.0, TEXT);
-        let (call, oct, xc, xo) = if k == 0 { ("call_l", "oct_l", x0 + 25.0, x0 + 73.0) } else { ("call_r", "oct_r", x0 + 73.0, x0 + 25.0) };
-        press(ui, st, call, xc, 54.0, Kind::Red);
-        press(ui, st, oct, xo, 54.0, Kind::Cream);
-        pan.text(&p, xc, 78.0, "call", 10.0, TEXT);
-        pan.text(&p, xo, 78.0, "octave", 10.0, TEXT);
-        digit(&p, pan.r(x0 + 11.0, 92.0, 36.0, 58.0), panel::segments(ram, 2 * k), pan.s);
-        digit(&p, pan.r(x0 + 51.0, 92.0, 36.0, 58.0), panel::segments(ram, 2 * k + 1), pan.s);
-        pan.text(&p, x0 + 49.0, 170.0, "PROGRAM NUMBER", 7.0, TEXT);
-    }
-    // octave LEDs: LEFT's on the left of the labels, RIGHT's on the right (between the two display boxes)
-    for (i, ((ol, or), l)) in OCT_L.iter().zip(OCT_R.iter()).zip(["up", "normal", "down"]).enumerate() {
-        let y = 102.0 + 20.0 * i as f32;
-        led(299.0, y, ram[ol.0] & (1 << ol.1) != 0);
-        led(337.0, y, ram[or.0] & (1 << or.1) != 0);
-        pan.text(&p, 318.0, y, l, 6.5, TEXT);
-    }
-    outline(450.0, 16.0, 102.0, 170.0);
-    pan.text(&p, 501.0, 26.0, "STEP", 11.0, TEXT);
-    press(ui, st, "step_load", 475.0, 54.0, Kind::Red);
-    press(ui, st, "step_enable", 527.0, 54.0, Kind::Cream);
-    pan.text(&p, 475.0, 78.0, "load", 10.0, TEXT);
-    pan.text(&p, 527.0, 78.0, "enable", 10.0, TEXT);
-    digit(&p, pan.r(463.0, 92.0, 36.0, 58.0), panel::segments(ram, 4), pan.s);
-    digit(&p, pan.r(503.0, 92.0, 36.0, 58.0), panel::segments(ram, 5), pan.s);
-    pan.text(&p, 501.0, 170.0, "STEP NUMBER", 7.5, TEXT);
-
-    // ---- programmer: remote / tape column and keypad
-    outline(188.0, 200.0, 225.0, 234.0);
-    press(ui, st, "edit", 218.0, 228.0, Kind::Grey);
-    led(248.0, 234.0, lit("edit"));
-    pan.text(&p, 248.0, 220.0, "edit", 8.0, TEXT);
-    pan.text(&p, 222.0, 258.0, "REMOTE", 10.5, TEXT);
-    press(ui, st, "store", 218.0, 290.0, Kind::Grey);
-    led(248.0, 296.0, lit("store"));
-    pan.text(&p, 248.0, 282.0, "store", 8.0, TEXT);
-    press(ui, st, "tape_load", 218.0, 335.0, Kind::Blue);
-    led(248.0, 341.0, lit("tape_load"));
-    pan.text(&p, 248.0, 327.0, "load", 8.0, TEXT);
-    pan.text(&p, 222.0, 360.0, "TAPE", 10.5, TEXT);
-    press(ui, st, "tape_dump", 218.0, 392.0, Kind::Blue);
-    led(248.0, 398.0, lit("tape_dump"));
-    pan.text(&p, 248.0, 384.0, "dump", 8.0, TEXT);
-    let keys = [["k1", "k2", "k3"], ["k4", "k5", "k6"], ["k7", "k8", "k9"], ["fwd", "k0", "rev"]];
-    for (r, row) in keys.iter().enumerate() {
-        for (c, id) in row.iter().enumerate() {
-            let (x, y) = (300.0 + 45.0 * c as f32, 228.0 + 50.0 * r as f32);
-            press(ui, st, id, x, y, Kind::Cream);
-            match *id {
-                "fwd" => pan.text(&p, x, y - 21.0, "FWD", 8.0, TEXT),
-                "rev" => pan.text(&p, x, y - 21.0, "REV", 8.0, TEXT),
-                k => pan.text(&p, x, y, &k[1..], 12.0, Color32::from_rgb(40, 40, 40)),
+    for &(id, x, y, sweep) in layout::KNOBS {
+        let place = |v: f32| sweep * (v / 127.0 - 0.5);
+        let area = at.around(x, y, KNOB_AREA, KNOB_AREA);
+        let v = match id {
+            "master_tune" => {
+                let mut v = params.master_tune.unmodulated_normalized_value() * 127.0;
+                if turn(ui, id, area, &mut v, true) {
+                    setter.begin_set_parameter(&params.master_tune);
+                    setter.set_parameter_normalized(&params.master_tune, v / 127.0);
+                    setter.end_set_parameter(&params.master_tune);
+                }
+                v
             }
-        }
-    }
-    pan.text(&p, 330.0, 423.0, "PROGRAMMER", 12.0, TEXT);
-
-    // ---- arpeggiator
-    outline(566.0, 10.0, 366.0, 222.0);
-    pan.text(&p, 682.0, 24.0, "mode", 11.0, TEXT);
-    for (id, x, l) in [("arp_up", 600.0, "UP"), ("arp_down", 682.0, "DOWN"), ("arp_random", 764.0, "RANDOM")] {
-        press(ui, st, id, x, 60.0, Kind::Cream);
-        led(x + 24.0, 48.0, lit(id));
-        pan.text(&p, x + 32.0, 64.0, l, 7.0, TEXT);
-    }
-    pan.text(&p, 682.0, 112.0, "ARPEGGIATOR", 13.0, TEXT);
-    for (id, x, l, kind) in [("arp_left", 600.0, "LEFT", Kind::Blue), ("arp_pause", 682.0, "PAUSE", Kind::Cream), ("arp_right", 764.0, "RIGHT", Kind::Blue)] {
-        press(ui, st, id, x, 152.0, kind);
-        led(x + 24.0, 140.0, lit(id));
-        pan.text(&p, x + 32.0, 172.0, l, 7.0, TEXT);
-    }
-    pan.text(&p, 682.0, 205.0, "assignment", 11.0, TEXT);
-    pan.text(&p, 870.0, 50.0, "speed", 11.0, TEXT);
-    if knob(ui, pan, "arp_speed", 870.0, 110.0, 22.0, &mut st.pots[POT_ARP_SPEED], Scale::None, true) {
-        send(Cmd::Pot(POT_ARP_SPEED, st.pots[POT_ARP_SPEED] as f64 * 1023.0 / 127.0));
-    }
-    pan.text(&p, 848.0, 158.0, "SLOW", 7.0, TEXT);
-    pan.text(&p, 894.0, 158.0, "FAST", 7.0, TEXT);
-    led(870.0, 182.0, lit("tempo"));
-    pan.text(&p, 870.0, 198.0, "tempo", 7.0, TEXT);
-
-    // ---- logo, tune, volume, power
-    outline(940.0, 10.0, 552.0, 222.0);
-    pan.text(&p, 1135.0, 44.0, "VOYETRA EIGHT", 34.0, TEXT);
-    pan.text(&p, 1135.0, 78.0, "polyphonic synthesizer module", 15.0, TEXT);
-    p.rect_stroke(pan.r(1350.0, 22.0, 80.0, 60.0), 4.0 * pan.s, Stroke::new(2.0 * pan.s, TEXT), StrokeKind::Inside);
-    pan.text(&p, 1390.0, 52.0, "OB", 30.0, TEXT);
-    press(ui, st, "autotune", 985.0, 140.0, Kind::Cream);
-    led(985.0, 117.0, lit("autotune"));
-    pan.text(&p, 985.0, 170.0, "AUTO TUNE", 7.5, TEXT);
-    // A440: the shift key, latched for the next button
-    let ar = pan.c(1055.0, 140.0, 34.0, 30.0);
-    let aresp = ui.interact(ar, ui.id().with("a440"), Sense::click());
-    p.rect_filled(ar.translate(Vec2::splat(1.5 * pan.s)), 3.0 * pan.s, Color32::from_black_alpha(160));
-    p.rect_filled(ar, 3.0 * pan.s, if st.a440 { BLUE.gamma_multiply(0.7) } else { BLUE });
-    if st.a440 { p.rect_stroke(ar.expand(3.0 * pan.s), 4.0 * pan.s, Stroke::new(2.0 * pan.s, LED_ON), StrokeKind::Outside); }
-    if aresp.clicked() { st.a440 = !st.a440; }
-    led(1055.0, 117.0, lit("a440"));
-    pan.text(&p, 1055.0, 170.0, "A 440", 7.5, TEXT);
-    let mut tune = params.master_tune.unmodulated_normalized_value() * 127.0;
-    if knob(ui, pan, "master_tune", 1150.0, 140.0, 24.0, &mut tune, Scale::Bipolar, true) {
-        setter.begin_set_parameter(&params.master_tune);
-        setter.set_parameter_normalized(&params.master_tune, tune / 127.0);
-        setter.end_set_parameter(&params.master_tune);
-    }
-    pan.text(&p, 1150.0, 192.0, "MASTER", 7.5, TEXT);
-    pan.text(&p, 1150.0, 202.0, "TUNE", 7.5, TEXT);
-    let mut vol = params.master.value() * 127.0;
-    if knob(ui, pan, "master_volume", 1270.0, 140.0, 24.0, &mut vol, Scale::Ten, false) {
-        setter.begin_set_parameter(&params.master);
-        setter.set_parameter(&params.master, vol / 127.0);
-        setter.end_set_parameter(&params.master);
-    }
-    pan.text(&p, 1270.0, 192.0, "MASTER", 7.5, TEXT);
-    pan.text(&p, 1270.0, 202.0, "VOLUME", 7.5, TEXT);
-    let pr = pan.c(1420.0, 140.0, 46.0, 58.0);
-    let presp = ui.interact(pr, ui.id().with("power"), Sense::click());
-    p.rect_filled(pr, 3.0 * pan.s, Color32::from_rgb(235, 235, 230));
-    let rocker = pr.shrink(5.0 * pan.s);
-    p.rect_filled(rocker, 2.0 * pan.s, if presp.is_pointer_button_down_on() { RED.gamma_multiply(0.6) } else { RED });
-    p.rect_filled(Rect::from_min_max(rocker.min, Pos2::new(rocker.max.x, rocker.center().y)), 2.0 * pan.s, Color32::from_white_alpha(40));
-    if presp.clicked() { send(Cmd::Power); }
-    pan.text(&p, 1420.0, 192.0, "POWER", 7.5, TEXT);
-
-    // ---- program parameter trimmers
-    p.rect_filled(pan.r(422.0, 240.0, 1070.0, 196.0), 6.0 * pan.s, TRIM_BG);
-    for (id, x, l1, l2) in [("reldef", 458.0, "RELEASE", "DEFEAT"), ("pbdef", 538.0, "PITCH BEND", "DEFEAT"), ("hold", 618.0, "HOLD", "")] {
-        let (il, ir) = (format!("{id}_l"), format!("{id}_r"));
-        press(ui, st, &il, x, 282.0, Kind::Grey);
-        press(ui, st, &ir, x, 382.0, Kind::Grey);
-        led(x, 257.0, lit(&il));
-        led(x, 407.0, lit(&ir));
-        pan.text(&p, x, 326.0, l1, 7.5, TRIM_TEXT);
-        if !l2.is_empty() { pan.text(&p, x, 336.0, l2, 7.5, TRIM_TEXT); }
-    }
-    pan.text(&p, 675.0, 282.0, "LEFT", 11.0, TRIM_TEXT);
-    pan.text(&p, 675.0, 382.0, "RIGHT", 11.0, TRIM_TEXT);
-    const TRIM_LABELS: [&str; 7] = ["A", "R", "LFO RATE", "GLIDE", "Fc", "DETUNE", "VOLUME"];
-    for (row, pots, y) in [(0, &POTS_L, 282.0), (1, &POTS_R, 382.0)] {
-        for (i, &(_, label, ch)) in pots.iter().enumerate() {
-            let x = 735.0 + 115.0 * i as f32;
-            let scale = if label == "volume" { Scale::Ten } else { Scale::Bipolar };
-            if knob(ui, pan, &format!("pot{ch}"), x, y, 20.0, &mut st.pots[ch], scale, true) {
-                send(Cmd::Pot(ch, st.pots[ch] as f64 * 1023.0 / 127.0));
+            "master_volume" => {
+                let mut v = params.master.value() * 127.0;
+                if turn(ui, id, area, &mut v, false) {
+                    setter.begin_set_parameter(&params.master);
+                    setter.set_parameter(&params.master, v / 127.0);
+                    setter.end_set_parameter(&params.master);
+                }
+                v
             }
-            if row == 0 { pan.text(&p, x, 326.0, TRIM_LABELS[i], 9.0, TRIM_TEXT); }
-        }
+            _ => {
+                let Some(ch) = pot(id) else { continue };
+                if turn(ui, id, area, &mut st.pots[ch], ch != PHONES) && ch != PHONES {
+                    send(Cmd::Pot(ch, st.pots[ch] as f64 * 1023.0 / 127.0));
+                }
+                st.pots[ch]
+            }
+        };
+        st.skin.knob(at, (x, y), place(v));
     }
-    pan.text(&p, 1010.0, 428.0, "PROGRAM  PARAMETER  TRIMMERS", 12.5, TRIM_TEXT);
+
+    for &(id, x, y, field) in layout::LEDS {
+        if led(ram, id) { st.skin.led(at, (x, y), field); }
+    }
+    for i in 0..3 {
+        st.skin.display(at, i, [panel::segments(ram, 2 * i), panel::segments(ram, 2 * i + 1)]);
+    }
 }
 
-/// A black knob with a pointer and a dot scale (−135..+135 degrees for 0..127). Returns true when changed.
-#[allow(clippy::too_many_arguments)]
-fn knob(ui: &mut egui::Ui, pan: &Pan, id: &str, x: f32, y: f32, r: f32, v: &mut f32, scale: Scale, center_reset: bool) -> bool {
-    let p = ui.painter().clone();
-    let c = pan.p(x, y);
-    let on_trim = y > 240.0 && x > 422.0;
-    let mark = if on_trim { TRIM_TEXT } else { TEXT };
-    for k in 0..=10 {
-        let a = (-225.0f32 + 27.0 * k as f32).to_radians();
-        let rr = (r + 7.0) * pan.s;
-        p.circle_filled(c + Vec2::new(a.cos(), a.sin()) * rr, 1.3 * pan.s, mark);
-        if scale == Scale::Ten && k % 2 == 0 {
-            let rt = (r + 15.0) * pan.s;
-            p.text(c + Vec2::new(a.cos(), a.sin()) * rt, Align2::CENTER_CENTER, format!("{k}"), pan.f(6.5), mark);
-        }
+/// Place of the headphone knob among the pots: a channel of the multiplexer without a pot. Nothing listens to it.
+const PHONES: usize = 2;
+
+/// The pot behind a knob of the layout: an index into `UiState::pots`, for all but the headphones the channel of the
+/// pot multiplexer.
+fn pot(id: &str) -> Option<usize> {
+    match id {
+        "phones" => Some(PHONES),
+        "arp_speed" => Some(POT_ARP_SPEED),
+        _ => id.strip_prefix("pot")?.parse().ok(),
     }
-    if scale == Scale::Bipolar {
-        p.text(c + Vec2::new(0.0, -(r + 15.0) * pan.s), Align2::CENTER_CENTER, "0", pan.f(7.0), mark);
-        p.text(c + Vec2::new(-(r + 12.0) * pan.s, (r + 8.0) * pan.s), Align2::CENTER_CENTER, "−", pan.f(8.0), mark);
-        p.text(c + Vec2::new((r + 12.0) * pan.s, (r + 8.0) * pan.s), Align2::CENTER_CENTER, "+", pan.f(8.0), mark);
+}
+
+fn led(ram: &[u8; 16], id: &str) -> bool {
+    let octave = |leds: &[(usize, u8); 3], i: usize| ram[leds[i].0] & (1 << leds[i].1) != 0;
+    match id {
+        "up_l" => octave(&OCT_L, 0),
+        "normal_l" => octave(&OCT_L, 1),
+        "down_l" => octave(&OCT_L, 2),
+        "up_r" => octave(&OCT_R, 0),
+        "normal_r" => octave(&OCT_R, 1),
+        "down_r" => octave(&OCT_R, 2),
+        _ => panel::led(ram, id),
     }
-    let rect = Rect::from_center_size(c, Vec2::splat(2.0 * r * pan.s));
-    let resp = ui.interact(rect, ui.id().with(id), Sense::click_and_drag());
+}
+
+/// Turn a knob (0..127) by dragging. Returns true when changed.
+fn turn(ui: &egui::Ui, id: &str, area: Rect, v: &mut f32, center_reset: bool) -> bool {
+    let resp = ui.interact(area, ui.id().with(id), Sense::click_and_drag());
     let old = *v;
     if resp.dragged() {
-        *v = (*v - resp.drag_delta().y * 0.6 / pan.s.max(0.3)).clamp(0.0, 127.0);
+        let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
+        *v = (*v - resp.drag_delta().y * 0.68 * fine).clamp(0.0, 127.0);
     }
     if center_reset && resp.double_clicked() { *v = 64.0; }
-    p.circle_filled(c + Vec2::splat(1.5 * pan.s), r * pan.s, Color32::from_black_alpha(120));
-    p.circle_filled(c, r * pan.s, Color32::from_rgb(18, 18, 18));
-    p.circle_stroke(c, r * pan.s, Stroke::new(1.5 * pan.s, Color32::from_rgb(70, 70, 70)));
-    p.circle_filled(c, r * 0.72 * pan.s, Color32::from_rgb(34, 34, 34));
-    let a = (-225.0 + 270.0 * *v / 127.0).to_radians();
-    let dir = Vec2::new(a.cos(), a.sin());
-    p.line_segment([c + dir * r * 0.25 * pan.s, c + dir * r * 0.95 * pan.s], Stroke::new(2.4 * pan.s, Color32::WHITE));
     *v != old
 }
 
-/// One red 7-segment digit; `seg` bit 0..6 = a..g, bit 7 = decimal point.
-fn digit(p: &egui::Painter, r: Rect, seg: u8, s: f32) {
-    p.rect_filled(r, 2.0 * s, Color32::from_rgb(28, 4, 4));
-    let (x0, y0) = (r.left() + 6.0 * s, r.top() + 5.0 * s);
-    let (w, h, t) = (r.width() - 14.0 * s, r.height() - 10.0 * s, 4.0 * s);
-    let hseg = |y: f32| Rect::from_min_size(Pos2::new(x0 + t, y), Vec2::new(w - 2.0 * t, t));
-    let vseg = |x: f32, y: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::new(t, h / 2.0 - t));
-    let segs = [
-        hseg(y0),
-        vseg(x0 + w - t, y0 + t),
-        vseg(x0 + w - t, y0 + h / 2.0 + t / 2.0),
-        hseg(y0 + h - t),
-        vseg(x0, y0 + h / 2.0 + t / 2.0),
-        vseg(x0, y0 + t),
-        hseg(y0 + h / 2.0 - t / 2.0),
-    ];
-    for (i, sg) in segs.iter().enumerate() {
-        p.rect_filled(*sg, 1.0 * s, if seg & (1 << i) != 0 { LED_ON } else { SEG_OFF });
-    }
-    p.circle_filled(Pos2::new(x0 + w + 4.0 * s, y0 + h), 2.2 * s, if seg & 0x80 != 0 { LED_ON } else { SEG_OFF });
+/// Ask for a bank file and load it. The dialog must not open inside the egui pass: it runs its own event loop, and
+/// baseview panics ("RefCell already borrowed") when a mouse or key event reaches the window during a pass. So it
+/// opens from the main queue once the pass is over (macOS wants dialogs on the main thread), or on its own thread.
+fn pick_bank(params: Arc<V8Params>, shared: Arc<Shared>) {
+    if shared.bank_dialog.swap(true, Ordering::Relaxed) { return; } // already open
+    let pick = move || {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Voyetra banks", &["syx", "wav", "bin"]).pick_file() {
+            let msg = load_bank(&path, &params, &shared).unwrap_or_else(|e| e);
+            if let Ok(mut s) = shared.status.lock() { *s = msg; }
+        }
+        shared.bank_dialog.store(false, Ordering::Relaxed);
+    };
+    #[cfg(target_os = "macos")]
+    dispatch2::DispatchQueue::main().exec_async(pick);
+    #[cfg(not(target_os = "macos"))]
+    std::thread::spawn(pick);
+}
+
+/// Put a bank file into the battery RAM and power-cycle the instrument; returns the status line.
+fn load_bank(path: &Path, params: &V8Params, shared: &Shared) -> Result<String, String> {
+    let b = bank::load(path)?;
+    let mut img = params.bram.lock().map(|b| b.clone()).unwrap_or_default();
+    if img.len() != 0x2000 { img = crate::default_bram(); }
+    b.apply(&mut img);
+    if let Ok(mut pb) = params.bram.lock() { *pb = img.clone(); }
+    let boxed: Box<[u8; 0x2000]> = img.into_boxed_slice().try_into().unwrap();
+    if let Ok(mut tx) = shared.cmd.lock() { let _ = tx.push(Cmd::LoadBram(boxed)); }
+    Ok(format!("{}: {} loaded", path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default(), b.summary()))
 }
 
 /// Bank loading and the analog performance controls.
-fn strip(ui: &mut egui::Ui, st: &mut UiState, send: &dyn Fn(Cmd), params: &V8Params, setter: &ParamSetter) {
+fn strip(ui: &mut egui::Ui, st: &mut UiState, params: &Arc<V8Params>, shared: &Arc<Shared>, setter: &ParamSetter) {
     ui.horizontal(|ui| {
         ui.style_mut().visuals.override_text_color = Some(TEXT);
         if ui.button("LOAD BANK…").on_hover_text("SysEx dump (.syx), cassette recording (.wav) or battery image (.bin)").clicked() {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Voyetra banks", &["syx", "wav", "bin"]).pick_file() {
-                st.status = match bank::load(&path) {
-                    Ok(b) => {
-                        let mut img = params.bram.lock().map(|b| b.clone()).unwrap_or_default();
-                        if img.len() != 0x2000 { img = crate::default_bram(); }
-                        b.apply(&mut img);
-                        if let Ok(mut pb) = params.bram.lock() { *pb = img.clone(); }
-                        let boxed: Box<[u8; 0x2000]> = img.into_boxed_slice().try_into().unwrap();
-                        send(Cmd::LoadBram(boxed));
-                        format!("{}: {} loaded", path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default(), b.summary())
-                    }
-                    Err(e) => e,
-                };
+            pick_bank(params.clone(), shared.clone());
+        }
+        if let Some(c) = audio::control() {
+            if ui.button("AUDIO/MIDI…").on_hover_text("Output device, channels, sample rate, buffer size and MIDI input").clicked() {
+                c.refresh();
+                st.audio_panel = true;
             }
         }
-        ui.label(&st.status);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            zoom_ui::menu(ui, params);
+            // what is left is for the status
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(&st.status).truncate()));
+        });
     });
     ui.horizontal(|ui| {
         ui.style_mut().visuals.override_text_color = Some(TEXT);
@@ -624,6 +468,20 @@ fn vpk5(ui: &mut egui::Ui, st: &mut UiState, send: &dyn Fn(Cmd), params: &V8Para
     }
 }
 
+/// The keyboard has gone while something on it was held (a project loaded meanwhile can do that): let go of it.
+fn release_keyboard(st: &mut UiState, send: &dyn Fn(Cmd), params: &V8Params, setter: &ParamSetter) {
+    if let Some(n) = st.note.take() { send(Cmd::Note(n, false, 64)); }
+    for (fwd, held) in [(false, &mut st.vpk_rev), (true, &mut st.vpk_fwd)] {
+        if std::mem::take(held) { send(Cmd::VpkButton(fwd, false)); }
+    }
+    if std::mem::take(&mut st.joy) != (0.0, 0.0) {
+        for p in [&params.joystick_x, &params.joystick_y] {
+            setter.set_parameter(p, 0.0);
+            setter.end_set_parameter(p);
+        }
+    }
+}
+
 /// Linear blend of two colours.
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -706,3 +564,64 @@ fn joystick(p: &egui::Painter, c: Pos2, u: f32, jx: f32, jy: f32) {
 }
 
 fn is_black(n: u8) -> bool { matches!(n % 12, 1 | 3 | 6 | 8 | 10) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panel::{GROUPS, LEDS, POTS_L, POTS_R};
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> { v.sort(); v }
+
+    #[test]
+    fn every_control_has_one_place() {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut buttons: Vec<_> = GROUPS.iter().flat_map(|g| g.1).map(|b| b.id.to_string()).collect();
+        buttons.push("a440".into());
+        assert_eq!(sorted(buttons), sorted(layout::BUTTONS.iter().map(|b| b.0.to_string()).collect()));
+        let mut knobs: Vec<_> = POTS_L.iter().chain(&POTS_R).map(|p| format!("pot{}", p.2)).collect();
+        knobs.extend(strings(&["arp_speed", "phones", "master_tune", "master_volume"]));
+        assert_eq!(sorted(knobs), sorted(layout::KNOBS.iter().map(|k| k.0.to_string()).collect()));
+        let mut leds: Vec<_> = LEDS.iter().map(|l| l.0.to_string()).collect();
+        leds.extend(strings(&["up_l", "normal_l", "down_l", "up_r", "normal_r", "down_r"]));
+        assert_eq!(sorted(leds), sorted(layout::LEDS.iter().map(|l| l.0.to_string()).collect()));
+    }
+
+    #[test]
+    fn the_trimmers_are_in_the_order_of_the_table() {
+        for row in [&POTS_L, &POTS_R] {
+            let x: Vec<f32> = row.iter().map(|p| layout::KNOBS.iter().find(|k| k.0 == format!("pot{}", p.2)).unwrap().1).collect();
+            assert!(x.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
+
+    #[test]
+    fn every_pot_has_its_own_channel() {
+        let mut all: Vec<_> = layout::KNOBS.iter().filter_map(|k| pot(k.0)).collect();
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!((all.len(), n), (16, 16));
+    }
+
+    #[test]
+    fn every_led_lights_up_alone() {
+        for &(id, ..) in layout::LEDS {
+            let lit = (0..16 * 8).filter(|b| led(&std::array::from_fn(|i| if i == b / 8 { 1 << (b % 8) } else { 0 }), id)).count();
+            assert_eq!(lit, 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn nothing_to_click_overlaps() {
+        let square = |id, x, y, a| (id, Rect::from_center_size(Pos2::new(x, y), Vec2::splat(a)));
+        let mut all: Vec<_> = layout::BUTTONS.iter().map(|b| square(b.0, b.1, b.2, BUTTON_AREA)).collect();
+        all.extend(layout::KNOBS.iter().map(|k| square(k.0, k.1, k.2, KNOB_AREA)));
+        let [x, y, w, h] = layout::POWER;
+        all.push(("power", Rect::from_center_size(Pos2::new(x, y), Vec2::new(w, h))));
+        let front = Rect::from_min_size(Pos2::ZERO, Vec2::new(layout::FRONT.0, layout::FRONT.1));
+        for (i, a) in all.iter().enumerate() {
+            assert!(front.contains_rect(a.1), "{}", a.0);
+            for b in &all[i + 1..] { assert!(!a.1.intersects(b.1), "{} and {}", a.0, b.0); }
+        }
+    }
+}

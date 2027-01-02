@@ -2,7 +2,7 @@
 
 use crate::egui::Vec2;
 use crate::egui::ViewportCommand;
-use crate::EguiState;
+use crate::{window_scale_id, EguiState, WindowScale};
 use baseview::gl::GlConfig;
 use baseview::PhySize;
 use baseview::{Size, WindowHandle, WindowOpenOptions, WindowScalePolicy};
@@ -57,6 +57,14 @@ unsafe impl HasRawWindowHandle for ParentWindowHandleAdapter {
     }
 }
 
+/// The size of the canvas in physical pixels for a window size in logical ones.
+pub(crate) fn physical(size: (u32, u32), pixels_per_point: f32) -> PhySize {
+    PhySize::new(
+        (size.0 as f32 * pixels_per_point).round() as u32,
+        (size.1 as f32 * pixels_per_point).round() as u32,
+    )
+}
+
 impl<T> Editor for EguiEditor<T>
 where
     T: 'static + Send + Sync,
@@ -108,20 +116,17 @@ where
             move |egui_ctx, queue, state| {
                 let setter = ParamSetter::new(context.as_ref());
 
-                // If the window was requested to resize
-                if let Some(new_size) = egui_state.requested_size.swap(None) {
-                    // Ask the plugin host to resize to self.size()
-                    if context.request_resize() {
-                        // Resize the content of egui window
-                        queue.resize(PhySize::new(new_size.0, new_size.1));
-                        egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                            new_size.0 as f32,
-                            new_size.1 as f32,
-                        )));
-
-                        // Update the state
-                        egui_state.size.store(new_size);
-                    }
+                // If the window was requested to resize, ask the host and then follow
+                if let Some(new_size) = egui_state.resolve_request(|| context.request_resize()) {
+                    // egui's own pixel density contains the zoom
+                    let native = egui_ctx
+                        .data(|d| d.get_temp::<WindowScale>(window_scale_id()))
+                        .map_or(1.0, |s| s.native);
+                    queue.resize(physical(new_size, native));
+                    egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+                        new_size.0 as f32,
+                        new_size.1 as f32,
+                    )));
                 }
 
                 // NeoV8: redraw continuously only for the first second (most DAWs open the GUI while
@@ -143,14 +148,8 @@ where
 
     /// Size of the editor window
     fn size(&self) -> (u32, u32) {
-        let new_size = self.egui_state.requested_size.load();
-        // This method will be used to ask the host for new size.
-        // If the editor is currently being resized and new size hasn't been consumed and set yet, return new requested size.
-        if let Some(new_size) = new_size {
-            new_size
-        } else {
-            self.egui_state.size()
-        }
+        // While the host is being asked for a new size, this is that size
+        self.egui_state.pending_or_current()
     }
 
     fn set_scale_factor(&self, factor: f32) -> bool {
@@ -189,7 +188,7 @@ unsafe impl Send for EguiEditorHandle {}
 
 impl Drop for EguiEditorHandle {
     fn drop(&mut self) {
-        self.egui_state.open.store(false, Ordering::Release);
+        self.egui_state.closed();
         // XXX: This should automatically happen when the handle gets dropped, but apparently not
         self.window.close();
     }

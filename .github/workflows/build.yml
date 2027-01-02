@@ -34,7 +34,7 @@ jobs:
         include:
           - { name: linux, os: ubuntu-22.04 }
           - { name: windows, os: windows-latest }
-          - { name: macos, os: macos-14 }
+          - { name: macos, os: macos-15 }
     runs-on: ${{ matrix.os }}
     env:
       # small, stripped binaries for distribution (the local release profile keeps debug info for profiling)
@@ -77,6 +77,10 @@ jobs:
             cargo xtask bundle v8-plugin --release
           fi
 
+      - name: Audio Unit
+        if: matrix.name == 'macos'
+        run: sh tools/au/build-au.sh engine/target/bundled/NeoV8.clap engine/target/bundled
+
       - name: app
         working-directory: engine
         run: |
@@ -108,7 +112,8 @@ jobs:
               (cd dist && 7z a -tzip NeoV8-windows.zip NeoV8-windows > /dev/null) ;;
             macos)
               sh tools/app/bundle-macos.sh engine/target/neov8-universal "$D"
-              codesign --force --deep -s - "$D"/NeoV8.clap "$D"/NeoV8.vst3
+              cp -R engine/target/bundled/NeoV8.component "$D"/
+              codesign --force --deep -s - "$D"/NeoV8.clap "$D"/NeoV8.vst3 "$D"/NeoV8.component
               (cd dist && ditto -c -k --keepParent NeoV8-macos NeoV8-macos.zip) ;;
           esac
           ls -la dist
